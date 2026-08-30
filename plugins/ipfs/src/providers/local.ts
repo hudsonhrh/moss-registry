@@ -5,11 +5,17 @@
  * the work, so we never need the on-disk site path or a bundled binary. The
  * `ipfs` CLI is only consulted (kubo-bootstrap.ts) to detect an installed
  * node and start it — never to download one.
+ *
+ * This provider deliberately does NOT publish IPNS. The site's stable name is
+ * owned by one layer only (ipns-identity.ts, keyed on moss's own keystore):
+ * the node's keystore holds a DIFFERENT key, so a fallback publish through it
+ * would move the site to a permanently different address on any transient
+ * failure of the identity path.
  */
 
 import type { IpfsProvider } from "./types";
 import type {
-  IpfsPluginConfig,
+  IpfsSettings,
   SiteFile,
   DeployOutput,
   ReadyState,
@@ -17,41 +23,41 @@ import type {
   UploadProgress,
 } from "../types";
 import {
-  IPNS_KEY_PREFIX,
   UPLOAD_TIMEOUT_MS,
   API_TIMEOUT_MS,
-  IPNS_PUBLISH_TIMEOUT_MS,
   DAEMON_PROBE_TIMEOUT_MS,
 } from "../constants";
-import { updateConfig } from "../config";
-import { providerGatewayUrl, kuboRpcBase, isDefaultNodeRpc } from "../gateways";
-import { postRaw, postMultipart, parseJson, toMultipartFiles } from "../http";
-import { promptLocalDaemon } from "../setup-panel";
-import { bootstrapLocalNode, kuboInstalled } from "../kubo-bootstrap";
+import { kuboRpcBase, isDefaultNodeRpc } from "../gateways";
+import { postRaw, postMultipart, toMultipartFiles } from "../http";
+import { promptLocalDaemon, promptDaemonConsent, type GatewayPortOffer } from "../setup-panel";
+import {
+  bootstrapLocalNode,
+  kuboInstalled,
+  diagnoseDaemon,
+  describeDaemonFailure,
+} from "../kubo-bootstrap";
+import { findFreeGatewayPort, setGatewayPort } from "../kubo-gateway";
+import { getState, updateState } from "../state";
 import { reportProgress, sleep } from "../utils";
+
+/** Why an automatic start did not produce a reachable daemon. */
+interface FailedStart {
+  reason: string;
+  /** Present when the failure is a taken gateway port we could move off. */
+  portOffer?: GatewayPortOffer;
+}
 
 interface KuboAddLine {
   Name: string;
   Hash: string;
   Size?: string;
 }
-interface KuboKeyList {
-  Keys?: Array<{ Name: string; Id: string }>;
-}
-interface KuboKeyGen {
-  Name: string;
-  Id: string;
-}
-interface KuboNamePublish {
-  Name: string;
-  Value: string;
-}
 
 export class LocalProvider implements IpfsProvider {
   readonly id = "local" as const;
   readonly label = "Local Kubo node";
 
-  constructor(private config: IpfsPluginConfig) {}
+  constructor(private config: IpfsSettings) {}
 
   private url(path: string): string {
     return `${kuboRpcBase(this.config)}/api/v0${path}`;
@@ -85,29 +91,56 @@ export class LocalProvider implements IpfsProvider {
   }
 
   async runSetup(): Promise<boolean> {
-    // Zero-click first: on the default same-machine endpoint, start an
-    // ALREADY-INSTALLED node automatically (never a download — when Kubo is
-    // missing, the panel explains and links the installer instead).
-    let bootstrapReason: string | undefined;
-    if (isDefaultNodeRpc(this.config)) {
-      bootstrapReason = await this.tryBootstrap();
-      if (bootstrapReason === undefined) return true;
-      console.warn(`   Node bootstrap didn't complete: ${bootstrapReason}`);
-    }
-    // Guidance panel with a Retry that re-probes the RPC each time.
-    // Loops until the daemon answers or the user cancels.
+    // One automatic start attempt per user decision: the first pass tries it,
+    // and each explicit Retry earns another. `pending` carries what the last
+    // attempt found, so the panel shows the daemon's own reason.
+    let mayAutoStart = isDefaultNodeRpc(this.config);
+    let pending: FailedStart | undefined;
+
     for (;;) {
       const state = await this.checkReady();
       if (state.ready) return true;
       const installed = await kuboInstalled();
-      const retry = await promptLocalDaemon({ reason: bootstrapReason ?? state.reason, installed });
-      if (!retry) return false;
-      bootstrapReason = undefined; // after a manual retry, show fresh probe state
+
+      if (mayAutoStart && installed) {
+        mayAutoStart = false;
+        if (await this.consentToRunADaemon()) {
+          pending = await this.tryBootstrap();
+          if (!pending) return true;
+          console.warn(`   Node bootstrap didn't complete: ${pending.reason}`);
+        }
+      }
+
+      const choice = await promptLocalDaemon({
+        reason: pending?.reason ?? state.reason,
+        installed,
+        portOffer: pending?.portOffer,
+      });
+      if (choice === "cancel") return false;
+      if (choice === "change-port" && pending?.portOffer) {
+        if (!(await setGatewayPort(pending.portOffer.suggested))) {
+          pending = { reason: "moss could not change the gateway port in your IPFS config." };
+          continue;
+        }
+      }
+      pending = undefined;
+      mayAutoStart = isDefaultNodeRpc(this.config);
     }
   }
 
-  /** Bootstrap + wait for readiness. Returns undefined on success, else a reason. */
-  private async tryBootstrap(): Promise<string | undefined> {
+  /**
+   * Consent to moss running a background daemon on this computer, asked once
+   * per project and remembered in the plugin's own state.
+   */
+  private async consentToRunADaemon(): Promise<boolean> {
+    if ((await getState()).daemonConsentAt) return true;
+    if (!(await promptDaemonConsent())) return false;
+    await updateState({ daemonConsentAt: new Date().toISOString() });
+    return true;
+  }
+
+  /** Bootstrap + wait for readiness. Returns undefined on success, else why not. */
+  private async tryBootstrap(): Promise<FailedStart | undefined> {
     // A heartbeat keeps the inactivity watchdog fed while the start attempt
     // runs (no event channels under QuickJS for finer-grained progress).
     let statusMessage = "Setting up an IPFS node...";
@@ -123,15 +156,25 @@ export class LocalProvider implements IpfsProvider {
     } finally {
       clearInterval(heartbeat);
     }
-    if (!result.ok) return result.reason ?? "Automatic node setup failed.";
-    // Daemon start is detached — poll the RPC until it answers (~45s budget;
-    // progress keeps the inactivity watchdog fed).
+
+    if (!result.ok) {
+      const reason = result.reason ?? "Automatic node setup failed.";
+      if (result.gatewayPortTaken === undefined) return { reason };
+      const suggested = await findFreeGatewayPort();
+      return suggested === null
+        ? { reason }
+        : { reason, portOffer: { taken: result.gatewayPortTaken, suggested } };
+    }
+
+    // The spawn is detached, so its exit status proves nothing — poll the RPC
+    // (~45s budget), then ask the process itself what went wrong.
     for (let i = 0; i < 22; i++) {
       await reportProgress("setup", 2, 10, `Waiting for the IPFS node... (${i + 1}/22)`);
       if (await this.daemonReachable()) return undefined;
       await sleep(2000);
     }
-    return "The IPFS node was started but its RPC did not come up in time.";
+    const diagnosis = result.daemon ? await diagnoseDaemon(result.daemon) : null;
+    return { reason: describeDaemonFailure(diagnosis) };
   }
 
   async uploadDir(files: SiteFile[], onProgress: UploadProgress): Promise<DeployOutput> {
@@ -173,89 +216,6 @@ export class LocalProvider implements IpfsProvider {
     }
   }
 
-  /**
-   * The project's keystore key name. Persisted on first use with a unique
-   * random suffix — the Kubo keystore is node-global, so a shared name would
-   * let another project republish THIS project's stable IPNS name.
-   */
-  private async ensureKeyName(): Promise<string> {
-    if (this.config.ipnsKey) return this.config.ipnsKey;
-    const keyName = newProjectKeyName();
-    // Persist immediately so a failed key-gen retries with the SAME name.
-    await updateConfig({ ipnsKey: keyName });
-    this.config.ipnsKey = keyName;
-    return keyName;
-  }
-
-  async publishIpns(cid: string): Promise<string | undefined> {
-    try {
-      const keyName = await this.ensureKeyName();
-      await this.ensureKey(keyName);
-      const res = await postRaw(
-        this.url(`/name/publish?arg=/ipfs/${cid}&key=${encodeURIComponent(keyName)}&lifetime=48h&allow-offline=true`),
-        {},
-        { timeoutMs: IPNS_PUBLISH_TIMEOUT_MS },
-      );
-      if (!res.ok) return undefined;
-      const published = parseJson<KuboNamePublish>(res);
-      const name = stripIpnsPrefix(published.Name);
-      if (name && name !== this.config.ipnsName) {
-        await updateConfig({ ipnsName: name, ipnsKey: keyName });
-        this.config.ipnsName = name;
-        this.config.ipnsKey = keyName;
-      }
-      return name || this.config.ipnsName;
-    } catch (e) {
-      console.warn(`[ipfs] Kubo IPNS publish failed: ${e instanceof Error ? e.message : e}`);
-      return undefined; // best-effort
-    }
-  }
-
-  gatewayUrl(cid: string): string {
-    return providerGatewayUrl("local", cid);
-  }
-
-  /** Create the IPNS keystore key if it doesn't exist yet; persist its id. */
-  private async ensureKey(keyName: string): Promise<void> {
-    const listRes = await postRaw(this.url("/key/list?l=false"), {}, { timeoutMs: API_TIMEOUT_MS });
-    if (listRes.ok) {
-      const list = parseJson<KuboKeyList>(listRes);
-      const existing = list.Keys?.find((k) => k.Name === keyName);
-      if (existing) {
-        if (existing.Id !== this.config.ipnsName) {
-          await updateConfig({ ipnsName: existing.Id, ipnsKey: keyName });
-          this.config.ipnsName = existing.Id;
-          this.config.ipnsKey = keyName;
-        }
-        return;
-      }
-    }
-    const genRes = await postRaw(
-      this.url(`/key/gen?arg=${encodeURIComponent(keyName)}&type=ed25519`),
-      {},
-      { timeoutMs: API_TIMEOUT_MS },
-    );
-    if (genRes.ok) {
-      const gen = parseJson<KuboKeyGen>(genRes);
-      await updateConfig({ ipnsName: gen.Id, ipnsKey: keyName });
-      this.config.ipnsName = gen.Id;
-      this.config.ipnsKey = keyName;
-    }
-  }
-}
-
-/** Drop a leading "/ipns/" if present. */
-function stripIpnsPrefix(name: string): string {
-  return name.replace(/^\/ipns\//, "");
-}
-
-/** Fresh unique keystore name for a project (e.g. "moss-site-3f9a12cd"). */
-export function newProjectKeyName(): string {
-  let suffix = "";
-  while (suffix.length < 8) {
-    suffix += Math.floor(Math.random() * 16).toString(16);
-  }
-  return `${IPNS_KEY_PREFIX}${suffix}`;
 }
 
 /**

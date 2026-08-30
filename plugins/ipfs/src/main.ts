@@ -23,11 +23,13 @@ import type {
   SiteFile,
   StructureVerdict,
 } from "./types";
-import { getConfig, applyUserSettings, recordSuccess, recordError } from "./config";
+import { readSettings } from "./settings";
+import { getState, recordSuccess, recordError } from "./state";
 import { getProvider, makeProviderById } from "./providers";
 import { readSiteFiles } from "./site-files";
 import { makeSiteRelative } from "./relative-urls";
 import { siteDisplayUrl, gatewayLinks } from "./gateways";
+import { localGatewayHost } from "./kubo-gateway";
 import { generateDnsTarget } from "./dnslink";
 import { categorizeError } from "./errors";
 import {
@@ -38,7 +40,7 @@ import {
   closeBrowser,
 } from "./utils";
 import { getUrl } from "./http";
-import { publishIdentityIpns } from "./ipns-identity";
+import { publishIdentityIpns, isPublished } from "./ipns-identity";
 import { showResultPanel, type ResultView } from "./result-panel";
 import { REACHABILITY_TIMEOUT_MS, HEARTBEAT_MS } from "./constants";
 
@@ -69,15 +71,16 @@ async function deploy(context: DeployContext): Promise<HookResult> {
     return { success: false, message: msg };
   }
 
-  // Single config read: persisted state + user settings overlay.
-  const persisted = await getConfig();
-  const firstDeploy = !persisted.lastCid;
-  const config = applyUserSettings(persisted, context.config);
+  // Settings come from moss (host-merged manifest defaults + the user's
+  // config.json); state is the plugin's own, in state.json.
+  const config = readSettings(context.config);
   if (!config.pinName) {
     // Default the pin label to the project's name (BaseContext.project_info);
     // providers fall back to "moss-site" when neither is available.
     config.pinName = context.project_info?.site_name || context.project_info?.folder_name;
   }
+  const state = await getState();
+  const firstDeploy = !state.lastCid;
   const provider = getProvider(config);
 
   // Progress state. The helper keeps the heartbeat's closure vars in sync with
@@ -145,7 +148,7 @@ async function deploy(context: DeployContext): Promise<HookResult> {
     const onUpload = (pct: number, msg: string): void => {
       void progress("uploading", Math.min(4 + Math.floor((pct / 100) * 3), 7), msg);
     };
-    const alreadyVerified = config.structureVerified?.[provider.id] === true;
+    const alreadyVerified = state.structureVerified?.[provider.id] === true;
     const upload = await provider.uploadDir(files, onUpload);
     const { cid, sizeBytes } = upload;
     console.log(`   Pinned CID: ${cid}`);
@@ -188,37 +191,35 @@ async function deploy(context: DeployContext): Promise<HookResult> {
     // concurrent with IPNS publish. (Pinata's shared gateway 403s HTML, and a
     // laptop node's content lags on public gateways — siteDisplayUrl picks the
     // URL that should genuinely work per provider.)
-    const displayUrl = siteDisplayUrl(cid, provider.id, config);
+    // Ask the node where its gateway is rather than assuming Kubo's default
+    // 8080, which moss's own preview server holds on every machine. Unknown
+    // means no local link is offered at all — better than one that 404s.
+    const localHost =
+      provider.id === "local" ? await localGatewayHost(config) : undefined;
+    const displayUrl = siteDisplayUrl(cid, provider.id, config, localHost);
     const isLivePromise = getUrl(`${displayUrl.replace(/\/$/, "")}/`, REACHABILITY_TIMEOUT_MS)
       .then((r) => r.ok)
       .catch(() => false);
 
-    // --- Publish a stable IPNS name (best-effort, but degradation is loud). ---
-    // Preferred: identity IPNS — the name derives from a moss-held key, so it
-    // is identical across providers and machines. Fallback: the provider's own
-    // IPNS (local Kubo keystore). Both absent → honest note.
+    // --- Publish the site's stable IPNS name. ---
+    // One owner: the name derives from moss's own key (ipns-identity.ts). A
+    // failure here is fatal for the deploy rather than routed around — the
+    // only other key available would publish the site at a DIFFERENT
+    // permanent address, which is worse than not publishing.
     let ipnsName: string | undefined;
-    let ipnsNote = "";
     if (config.useIpns) {
       await progress("publishing", 9, "Publishing IPNS name...");
-      const identity = await publishIdentityIpns(cid, config);
-      if (identity) {
-        ipnsName = identity.name;
-        console.log(`   IPNS (identity): ${ipnsName} seq=${identity.sequence}`);
-      } else if (provider.publishIpns) {
-        ipnsName = await provider.publishIpns(cid);
-        if (ipnsName) {
-          console.log(`   IPNS: ${ipnsName}`);
-        } else {
-          ipnsNote = `\n\nNote: IPNS publish failed on ${provider.label} this deploy — the URL above points at this deploy's CID.`;
-          console.warn("   IPNS publish failed — continuing with CID-only URLs.");
-        }
-      } else {
-        ipnsNote =
-          `\n\nNote: ${provider.label} does not support IPNS — the URL points at this deploy's CID. ` +
-          `Use the local IPFS node provider for a stable IPNS name, or set up a custom domain (DNSLink).`;
+      const outcome = await publishIdentityIpns(cid, config);
+      if (!isPublished(outcome)) {
+        throw new Error(
+          `Your site was pinned (CID ${cid}), but its stable IPNS address could not be ` +
+            `updated, so the address still points at your previous deploy: ${outcome.reason}`,
+        );
       }
+      ipnsName = outcome.name;
+      console.log(`   IPNS: ${ipnsName} seq=${outcome.sequence}`);
     }
+
     // --- Co-pin: same CID, one more keeper (best-effort, never fatal). ---
     // Both backends produce byte-identical CIDs, so this is pure redundancy:
     // the address doesn't change, one more party keeps the bytes alive.
@@ -254,15 +255,14 @@ async function deploy(context: DeployContext): Promise<HookResult> {
     // --- Persist derived state in one write. ---
     await recordSuccess(cid, {
       lastUsedIpns: !!ipnsName,
-      ...(ipnsName ? { ipnsName } : {}),
       ...(verifiedNow && !alreadyVerified
-        ? { structureVerified: { ...persisted.structureVerified, [provider.id]: true } }
+        ? { structureVerified: { ...state.structureVerified, [provider.id]: true } }
         : {}),
     });
 
-    const links = gatewayLinks(cid, ipnsName, provider.id, config);
+    const links = gatewayLinks(cid, ipnsName, provider.id, config, localHost);
     const domain = context.domain;
-    const dnsTarget = domain ? generateDnsTarget({ ipnsName, cid }) : undefined;
+    const dnsTarget = domain ? generateDnsTarget({ cid }) : undefined;
 
     await progress("complete", 10, "Published to IPFS!");
     stopHeartbeat();
@@ -282,8 +282,7 @@ async function deploy(context: DeployContext): Promise<HookResult> {
       `CID: ${cid}\n\n` +
       `Pinned via ${provider.label}.` +
       (coPinnedId ? ` Also pinned to ${coPinnedId === "local" ? "your local node" : "Pinata"}.` : ``) +
-      availabilityNote +
-      ipnsNote;
+      availabilityNote;
 
     await showToast({
       message: "Published to IPFS!",
@@ -302,7 +301,6 @@ async function deploy(context: DeployContext): Promise<HookResult> {
         primaryUrl: displayUrl,
         links,
         domain,
-        domainStable: !!ipnsName,
         localOnly,
       };
       await showResultPanel(view);
@@ -356,35 +354,24 @@ async function configure_domain(context: ConfigureDomainContext): Promise<HookRe
   console.log(`IPFS Deployer: Configuring custom domain "${domain}"...`);
 
   const meta = context.deployment?.metadata;
+  const state = meta?.cid ? undefined : await getState();
+  const cid = meta?.cid || state?.lastCid;
+  const ipnsName = meta ? meta.ipns_name || undefined : state?.ipnsName;
 
-  let cid: string | undefined;
-  let ipnsName: string | undefined;
-  if (meta && (meta.cid || meta.ipns_name)) {
-    // Deployment metadata is the source of truth for what THIS deploy emitted.
-    // An empty ipns_name means the deploy used a CID target (IPNS off) — do NOT
-    // fall back to a persisted (possibly stale) IPNS name.
-    cid = meta.cid || undefined;
-    ipnsName = meta.ipns_name || undefined;
-  } else {
-    // No deployment metadata (e.g. a standalone call) — best-effort from
-    // persisted state. Only treat the domain as IPNS-backed if the last deploy
-    // actually published one.
-    const persisted = await getConfig();
-    cid = persisted.lastCid;
-    ipnsName = persisted.lastUsedIpns ? persisted.ipnsName : undefined;
-  }
-
-  if (!cid && !ipnsName) {
+  if (!cid) {
     return { success: false, message: "No IPFS deployment found. Deploy first." };
   }
 
-  const target = ipnsName ? `/ipns/${ipnsName}` : `/ipfs/${cid}`;
   const message =
     `Custom domain "${domain}" is set up for IPFS via DNSLink.\n\n` +
-    `A TXT record on _dnslink.${domain} points to ${target}.\n` +
+    `A TXT record on _dnslink.${domain} points to /ipfs/${cid}, this publish's content. ` +
+    `Publishing again gives you a new record to paste — moss shows it each time.\n` +
     (ipnsName
-      ? `Because it uses IPNS, future deploys update automatically — no DNS changes needed.\n`
-      : `This points at a fixed CID; re-run deploy with IPNS enabled to avoid editing DNS each publish.\n`) +
+      ? `Your site also has a stable IPNS address (${ipnsName}) that always follows the ` +
+        `latest publish. It isn't the domain's target because an IPNS record expires ` +
+        `48 hours after the publish that made it, which would take the domain down ` +
+        `between publishes.\n`
+      : ``) +
     `Your site resolves at https://${domain} through DNSLink-aware gateways (dweb.link, ipfs.io).`;
 
   return { success: true, message };
